@@ -1,0 +1,8 @@
+{
+  "crons": [
+    {
+      "path": "/api/internal/thumbnails/run",
+      "schedule": "0 3 * * *"
+    }
+  ]
+}
