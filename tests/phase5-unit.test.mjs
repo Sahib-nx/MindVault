@@ -1285,8 +1285,10 @@ test("search page and settings are wired to Phase 5 without changing Phase 4 gen
   const searchPage = readSource("app", "(app)", "search", "page.tsx");
   assert.match(searchPage, /parseSearchUrlParams/);
   assert.match(searchPage, /searchResourcesForUser/);
-  assert.match(searchPage, /loadEmbeddingSettingsSummary/);
+  assert.match(searchPage, /deferEmbeddingSummary/);
   assert.match(searchPage, /SEARCH_MODE_COOKIE/);
+  const searchStatusRoute = readSource("app", "api", "search", "status", "route.ts");
+  assert.match(searchStatusRoute, /loadEmbeddingSettingsSummary/);
 
   const settingsPage = readSource("app", "(app)", "settings", "page.tsx");
   assert.match(settingsPage, /loadEmbeddingSettingsSummary/);

@@ -57,7 +57,23 @@ function authError<T>(): ActionResult<T> {
 }
 
 function refreshLibrary() {
+  // Used only when collections/tags or total resource membership changes.
   revalidatePath("/", "layout");
+}
+
+function refreshResourceState(resourceId: string) {
+  // Targeted invalidation for status/favorite/enrichment changes that do not
+  // alter the global collections/tags lists loaded in (app)/layout.tsx.
+  revalidatePath("/");
+  revalidatePath("/resources");
+  revalidatePath(`/resources/${resourceId}`);
+  revalidatePath("/favorites");
+  revalidatePath("/unread");
+  revalidatePath("/learning");
+  revalidatePath("/completed");
+  revalidatePath("/archive");
+  revalidatePath("/recently-saved");
+  revalidatePath("/rediscover");
 }
 
 /**
@@ -620,7 +636,7 @@ export async function retryResourceEnrichmentAction(
     return { ok: false, code: "not_found", error: "This resource is no longer in your library." };
   }
 
-  refreshLibrary();
+  refreshResourceState(parsed.data.id);
   if (outcome === "waiting_for_ai") {
     return { ok: true, data: { status: "waiting_for_ai" } };
   }
@@ -654,7 +670,7 @@ export async function toggleFavoriteAction(input: {
     return { ok: false, code: "not_found", error: "This resource is no longer in your library." };
   }
 
-  refreshLibrary();
+  refreshResourceState(parsed.data.id);
   return { ok: true, data: null };
 }
 
@@ -684,7 +700,7 @@ export async function setResourceStatusAction(input: {
     return { ok: false, code: "not_found", error: "This resource is no longer in your library." };
   }
 
-  refreshLibrary();
+  refreshResourceState(parsed.data.id);
   return { ok: true, data: null };
 }
 

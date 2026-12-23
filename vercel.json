@@ -3,6 +3,10 @@
     {
       "path": "/api/internal/thumbnails/run",
       "schedule": "0 3 * * *"
+    },
+    {
+      "path": "/api/internal/ai-jobs/run",
+      "schedule": "15 3 * * *"
     }
   ]
 }

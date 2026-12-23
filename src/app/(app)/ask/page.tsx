@@ -20,7 +20,7 @@ export default async function AskPage() {
 
   const supabase = await createClient();
   const [aiSummary, embeddingSummary, conversations] = await Promise.all([
-    loadAISettingsSummary(user.id, supabase),
+    loadAISettingsSummary(user.id),
     loadEmbeddingSettingsSummary(user.id, supabase),
     listConversationsForUser(supabase, user.id),
   ]);

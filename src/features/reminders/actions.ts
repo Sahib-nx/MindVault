@@ -49,7 +49,6 @@ function errorMessage(error: unknown, fallback: string): string {
 
 function revalidateReminders(resourceId?: string) {
   revalidatePath("/reminders", "layout");
-  revalidatePath("/", "layout");
   if (resourceId) revalidatePath(`/resources/${resourceId}`);
 }
 

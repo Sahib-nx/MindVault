@@ -11,7 +11,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { saveResourceAction } from "@/features/library/actions";
 import { useLibrary } from "@/features/library/library-provider";
 import { scheduleShareTargetAutoSave } from "@/features/library/share-target-auto-save";
-import { extractFirstUrl, sharedTextWithoutUrl } from "@/lib/capture/extract-core";
+import { parseSharePayload } from "@/lib/capture/share-payload";
 
 interface ShareTargetCaptureProps {
   title: string;
@@ -35,22 +35,13 @@ export function ShareTargetCapture({ title, text, url }: ShareTargetCaptureProps
   const router = useRouter();
   const { openSaveDialog } = useLibrary();
 
-  const sharedUrl = React.useMemo(
-    () => extractFirstUrl(url) ?? extractFirstUrl(text) ?? extractFirstUrl(title),
+  const parsedShare = React.useMemo(
+    () => parseSharePayload({ title, text, url }),
     [title, text, url],
   );
-
-  const sharedTitle = React.useMemo(() => {
-    const trimmed = title.trim().slice(0, 500);
-    if (!trimmed || trimmed === sharedUrl) return undefined;
-    return trimmed;
-  }, [title, sharedUrl]);
-
-  const sharedDescription = React.useMemo(() => {
-    const leftover = sharedTextWithoutUrl(text, sharedUrl);
-    if (!leftover || (sharedTitle && leftover === sharedTitle)) return undefined;
-    return leftover.slice(0, 5000);
-  }, [text, sharedUrl, sharedTitle]);
+  const sharedUrl = parsedShare.url;
+  const sharedTitle = parsedShare.title;
+  const sharedDescription = parsedShare.description;
 
   const [state, setState] = React.useState<CaptureState>(() =>
     sharedUrl ? { status: "saving" } : { status: "missing" },

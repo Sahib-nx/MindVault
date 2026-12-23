@@ -548,7 +548,7 @@ test("enrichment prompt delimits untrusted content, neutralizes delimiters and r
   assert.match(ENRICHMENT_SYSTEM_INSTRUCTION, /Prefer existing tags/);
   assert.match(
     ENRICHMENT_SYSTEM_INSTRUCTION,
-    /Never create both collection_id and new_collection_name/,
+    /Never (?:create|set) both collection_id and new_collection_name/,
   );
   assert.doesNotMatch(prompt, /AI_CREDENTIALS_ENCRYPTION_KEY|process\.env|api_key/i);
 });
@@ -1252,17 +1252,20 @@ test("resource queries map AI summary, capture and enrichment fields", () => {
   assert.match(queries, /\^\[a-z0-9_\]\{1,64\}\$/);
 });
 
-test("resource detail shows AI summary, safe statuses, retry and bounded polling", () => {
+test("resource detail shows AI summary, safe statuses, retry and bounded lightweight polling", () => {
   const detail = readSource("src", "features", "library", "resource-detail.tsx");
   assert.match(detail, /retryResourceEnrichmentAction/);
-  assert.match(detail, /resource\.aiSummary/);
+  assert.match(detail, /effectiveAiSummary/);
   assert.match(detail, /AI organization/);
   assert.match(detail, /Retry AI organization/);
   assert.match(detail, /Open AI settings/);
   assert.match(detail, /waiting_for_ai/);
-  assert.match(detail, /window\.setInterval/);
-  assert.match(detail, /window\.clearInterval/);
-  assert.match(detail, /router\.refresh\(\)/);
+  assert.match(detail, /\/api\/resources\/\$\{resource\.id\}\/status/);
+  assert.match(detail, /BACKOFF_MS = \[4_000, 8_000, 15_000\]/);
+  assert.match(detail, /window\.setTimeout/);
+  assert.match(detail, /window\.clearTimeout/);
+  assert.match(detail, /inFlight\?\.abort\(\)/);
+  assert.match(detail, /visibilitychange/);
   assert.match(detail, /Date\.now\(\) \+ 60_000/, "polling is bounded");
   assert.match(detail, /AI summary generated from the link and safely extracted page metadata/);
   assert.doesNotMatch(detail, /dangerouslySetInnerHTML|innerHTML|eval\(/);
@@ -1291,8 +1294,10 @@ test("PWA share target is wired to a protected capture page with duplicate and e
   const autoSave = readSource("src", "features", "library", "share-target-auto-save.ts");
   assert.match(capture, /saveResourceAction/);
   assert.match(capture, /captureSource: "share_target"/);
-  assert.match(capture, /extractFirstUrl/);
-  assert.match(capture, /sharedTextWithoutUrl/);
+  assert.match(capture, /parseSharePayload/);
+  const sharePayload = readSource("src", "lib", "capture", "share-payload.ts");
+  assert.match(sharePayload, /extractFirstUrl/);
+  assert.match(sharePayload, /sharedTextWithoutUrl/);
   assert.match(capture, /scheduleShareTargetAutoSave\(/, "auto-save uses the testable scheduler");
   assert.match(
     autoSave,

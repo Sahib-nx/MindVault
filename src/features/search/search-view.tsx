@@ -57,7 +57,7 @@ import {
   type SearchSort,
   type SearchStatusFilter,
 } from "@/features/search/types";
-import { isTimeoutError, withTimeout } from "@/lib/client-request";
+import { fetchWithTimeout, isTimeoutError, withTimeout } from "@/lib/client-request";
 import { getSemanticAvailability } from "@/lib/embeddings/readiness";
 import type { EmbeddingSettingsSummary } from "@/lib/embeddings/types";
 import { resourceTypeMeta, resourceTypes } from "@/lib/resource-meta";
@@ -119,6 +119,8 @@ interface SearchViewProps {
   initialSignature: string;
   hasExplicitMode: boolean;
   initialEmbeddingSummary: EmbeddingSettingsSummary;
+  /** When true, fetches real embedding status non-blockingly after mount. */
+  deferEmbeddingSummary?: boolean;
 }
 
 function metaFromResponse(response: SearchResponse): SearchMeta {
@@ -175,6 +177,7 @@ export function SearchView({
   initialSignature,
   hasExplicitMode,
   initialEmbeddingSummary,
+  deferEmbeddingSummary = false,
 }: SearchViewProps) {
   const router = useRouter();
   const {
@@ -200,6 +203,7 @@ export function SearchView({
     React.useState<EmbeddingSettingsSummary>(initialEmbeddingSummary);
 
   const [loadingMore, setLoadingMore] = React.useState(false);
+  const [searching, setSearching] = React.useState(false);
   const [loadMoreError, setLoadMoreError] = React.useState<string | null>(null);
   const [embeddingPending, setEmbeddingPending] = React.useState<"process" | "retry" | null>(null);
   const [isPending, startTransition] = React.useTransition();
@@ -209,10 +213,21 @@ export function SearchView({
   const lastServerSignatureRef = React.useRef(initialSignature);
   const lastServerResponseRef = React.useRef(initial);
   const loadMoreRequestRef = React.useRef(0);
+  const searchRequestRef = React.useRef(0);
   const loadingMoreRef = React.useRef(false);
+  const mountedRef = React.useRef(true);
   const syncedInitialUrlRef = React.useRef(false);
   const modeInitializedRef = React.useRef(false);
   const localStateRef = React.useRef({ query, mode, filters, resultsLength: results.length });
+
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      searchRequestRef.current += 1;
+      loadMoreRequestRef.current += 1;
+    };
+  }, []);
 
   React.useEffect(() => {
     localStateRef.current = { query, mode, filters, resultsLength: results.length };
@@ -228,6 +243,34 @@ export function SearchView({
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setEmbeddingSummary(initialEmbeddingSummary);
   }, [initialEmbeddingSummary]);
+
+  // Non-blocking fetch of live embedding status so opening /search never waits
+  // for user_settings, embedding counts or credential metadata.
+  React.useEffect(() => {
+    if (!deferEmbeddingSummary) return;
+    const controller = new AbortController();
+    void (async () => {
+      try {
+        const response = await fetchWithTimeout(
+          "/api/search/status",
+          { method: "GET", headers: { Accept: "application/json" } },
+          { timeoutMs: 10_000, signal: controller.signal },
+        );
+        if (!response.ok) return;
+        const payload = (await response.json()) as {
+          ok?: boolean;
+          data?: EmbeddingSettingsSummary;
+        };
+        if (controller.signal.aborted || !mountedRef.current) return;
+        if (payload.ok && payload.data) {
+          setEmbeddingSummary(payload.data);
+        }
+      } catch {
+        // Keyword search remains fully usable even if status lookup fails/aborts.
+      }
+    })();
+    return () => controller.abort();
+  }, [deferEmbeddingSummary]);
 
   // Persist the selected mode in this browser. On the first mount, if the URL
   // did not specify a mode, prefer a stored localStorage value over the server
@@ -269,15 +312,109 @@ export function SearchView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Clear pending local navigation marker on browser back/forward so the
-  // server-rendered props for the history entry are applied.
+  const runInteractiveSearch = React.useCallback(
+    async (
+      nextQuery: string,
+      nextMode: SearchMode,
+      nextFilters: SearchFilters,
+      targetUrl: string,
+    ) => {
+      const trimmed = nextQuery.trim();
+      const requestId = ++searchRequestRef.current;
+      loadMoreRequestRef.current += 1;
+      loadingMoreRef.current = false;
+      setLoadingMore(false);
+      setLoadMoreError(null);
+
+      if (!trimmed) {
+        setSearching(false);
+        setResults([]);
+        setTotal(0);
+        setMeta({
+          mode: nextMode,
+          appliedMode: "keyword",
+          semanticApplied: false,
+          notice: null,
+        });
+        return;
+      }
+
+      setSearching(true);
+      const inputPayload: SearchInput = {
+        query: trimmed,
+        mode: nextMode,
+        filters: nextFilters,
+        offset: 0,
+        limit: SEARCH_PAGE_SIZE,
+      };
+
+      try {
+        const result = await withTimeout(
+          searchLibraryAction(inputPayload),
+          30_000,
+          "Search took too long. Check your connection and try again.",
+        );
+        if (!mountedRef.current || requestId !== searchRequestRef.current) return;
+        const local = localStateRef.current;
+        if (buildSearchUrl(local.query, local.mode, local.filters) !== targetUrl) return;
+
+        if (!result.ok || !result.data) {
+          setResults([]);
+          setTotal(0);
+          setMeta({
+            mode: nextMode,
+            appliedMode: "keyword",
+            semanticApplied: false,
+            notice: {
+              code: "search_error",
+              message: result.error ?? "Could not search your library. Try again.",
+            },
+          });
+          return;
+        }
+        setResults(result.data.resources);
+        setTotal(result.data.total);
+        setMeta(metaFromResponse(result.data));
+      } catch (error) {
+        if (!mountedRef.current || requestId !== searchRequestRef.current) return;
+        setResults([]);
+        setTotal(0);
+        setMeta({
+          mode: nextMode,
+          appliedMode: "keyword",
+          semanticApplied: false,
+          notice: {
+            code: "search_error",
+            message: isTimeoutError(error)
+              ? "Search took too long. Check your connection and try again."
+              : "Could not search your library. Try again.",
+          },
+        });
+      } finally {
+        if (mountedRef.current && requestId === searchRequestRef.current) {
+          setSearching(false);
+        }
+      }
+    },
+    [],
+  );
+
+  // Restore query/mode/filters on browser back/forward and run the search
+  // without forcing a full-page RSC transition.
   React.useEffect(() => {
     const onPopState = () => {
       pendingLocalSignatureRef.current = null;
+      const parsed = parseSearchQueryString(window.location.search);
+      const nextUrl = buildSearchUrl(parsed.query, parsed.mode, parsed.filters);
+      setInput(parsed.query);
+      setQuery(parsed.query);
+      setMode(parsed.mode);
+      setFilters(parsed.filters);
+      void runInteractiveSearch(parsed.query, parsed.mode, parsed.filters, nextUrl);
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
-  }, []);
+  }, [runInteractiveSearch]);
 
   // Apply server-rendered props for back/forward navigation and refreshes.
   React.useEffect(() => {
@@ -379,19 +516,14 @@ export function SearchView({
       }
     }
 
-    pendingLocalSignatureRef.current = stateUrl;
-    loadMoreRequestRef.current += 1;
-    loadingMoreRef.current = false;
-    setLoadingMore(false);
-    setLoadMoreError(null);
-    startTransition(() => {
-      if (navMode === "push") {
-        router.push(stateUrl, { scroll: false });
-      } else {
-        router.replace(stateUrl, { scroll: false });
-      }
-    });
-  }, [query, mode, filters, router, startTransition, hasExplicitMode]);
+    pendingLocalSignatureRef.current = null;
+    if (navMode === "push") {
+      window.history.pushState(null, "", stateUrl);
+    } else {
+      window.history.replaceState(null, "", stateUrl);
+    }
+    void runInteractiveSearch(query, mode, filters, stateUrl);
+  }, [query, mode, filters, hasExplicitMode, runInteractiveSearch]);
 
   const updateFilter = <K extends keyof SearchFilters>(key: K, value: SearchFilters[K]) => {
     setFilters((previous) => {
@@ -445,7 +577,8 @@ export function SearchView({
   };
 
   const retrySearch = () => {
-    startTransition(() => router.refresh());
+    const targetUrl = buildSearchUrl(query, mode, filters);
+    void runInteractiveSearch(query, mode, filters, targetUrl);
   };
 
   const loadMore = async () => {
@@ -572,7 +705,7 @@ export function SearchView({
   const hasQuery = query.trim().length > 0;
   const activeFilters = activeFilterCount(filters);
   const hasFilters = activeFilters > 0;
-  const loading = isPending && hasQuery;
+  const loading = (searching || isPending) && hasQuery;
   const searchError = meta.notice?.code === "search_error" ? meta.notice.message : null;
   const degradationNotice = meta.notice && meta.notice.code !== "search_error" ? meta.notice : null;
   const hasPendingWork = status.pendingCount > 0 || status.queuedJobs > 0 || status.runningJobs > 0;

@@ -51,8 +51,19 @@ export function parseResourceUrl(raw: string): ParsedResourceUrl {
 export function fallbackTitleFromUrl(raw: string): string {
   try {
     const url = new URL(raw);
-    const host = url.hostname.replace(/^www\./, "");
+    const host = url.hostname.toLowerCase().replace(/^www\./, "");
     const segments = url.pathname.split("/").filter(Boolean);
+
+    // Instagram URLs contain opaque shortcodes (e.g. /reel/DHP4LPSQ0/) that
+    // make poor titles; use clean honest platform-aware fallbacks instead.
+    if (host === "instagram.com" || host.endsWith(".instagram.com")) {
+      const first = (segments[0] ?? "").toLowerCase();
+      if (first === "reel" || first === "reels") return "Instagram Reel";
+      if (first === "p") return "Instagram Post";
+      if (first === "tv") return "Instagram Video";
+      return "Instagram Link";
+    }
+
     const last = segments.length > 0 ? segments[segments.length - 1] : "";
 
     let candidate = "";

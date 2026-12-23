@@ -53,7 +53,7 @@ function errorMessage(error: unknown, fallback: string): string {
 
 function revalidateNotes() {
   revalidatePath("/notes", "layout");
-  revalidatePath("/", "layout");
+  revalidatePath("/rediscover");
 }
 
 export async function createNoteAction(input: CreateNoteInput): Promise<NoteActionResult<Note>> {

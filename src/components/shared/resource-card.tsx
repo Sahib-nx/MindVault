@@ -14,6 +14,7 @@ import {
   FolderKanban,
   MoreHorizontal,
   PlayCircle,
+  Sparkles,
   Star,
   Tag,
   Trash2,
@@ -355,6 +356,40 @@ function CollectionLabel({
   );
 }
 
+function CardDescriptionText({
+  description,
+  aiSummary,
+  className,
+}: {
+  description: string;
+  aiSummary: string | null;
+  className?: string;
+}) {
+  const userText = description.trim();
+  if (userText) {
+    return (
+      <p className={cn("text-muted-foreground line-clamp-2 text-sm leading-relaxed", className)}>
+        {userText}
+      </p>
+    );
+  }
+  const summaryText = aiSummary?.trim();
+  if (summaryText) {
+    return (
+      <p className={cn("text-muted-foreground line-clamp-2 text-sm leading-relaxed", className)}>
+        <Sparkles className="text-primary mr-1 inline size-3.5 align-text-bottom" aria-hidden />
+        <span className="sr-only">AI summary: </span>
+        {summaryText}
+      </p>
+    );
+  }
+  return (
+    <p className={cn("text-muted-foreground/80 line-clamp-2 text-sm leading-relaxed", className)}>
+      No description added yet.
+    </p>
+  );
+}
+
 export const ResourceCard = React.memo(function ResourceCard({
   resource,
   variant = "grid",
@@ -411,9 +446,7 @@ export const ResourceCard = React.memo(function ResourceCard({
               {resource.title}
             </Link>
           </h3>
-          <p className="text-muted-foreground line-clamp-2 text-sm leading-relaxed">
-            {resource.description || "No description added yet."}
-          </p>
+          <CardDescriptionText description={resource.description} aiSummary={resource.aiSummary} />
 
           <ResourceMeta
             resource={resource}
@@ -484,9 +517,11 @@ export const ResourceCard = React.memo(function ResourceCard({
           </div>
         </div>
 
-        <p className="text-muted-foreground line-clamp-2 min-h-[2.7em] text-sm leading-relaxed">
-          {resource.description || "No description added yet."}
-        </p>
+        <CardDescriptionText
+          description={resource.description}
+          aiSummary={resource.aiSummary}
+          className="min-h-[2.7em]"
+        />
 
         <div className="mt-auto flex flex-col gap-2.5 pt-2">
           <ResourceTags tags={resource.tags} />

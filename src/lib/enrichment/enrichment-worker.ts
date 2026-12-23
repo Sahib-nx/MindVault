@@ -6,6 +6,7 @@ import { isEncryptionKeyConfigured } from "@/lib/ai/encryption";
 import { isAIProviderId } from "@/lib/ai/registry";
 import type { AIProviderId } from "@/lib/ai/types";
 import { extractUrlMetadata } from "@/lib/capture/extractor";
+import { fetchYouTubeOEmbedMetadata } from "@/lib/capture/youtube-oembed";
 import { loadActiveEmbeddingContext } from "@/lib/embeddings/embedding-service";
 import { createEnrichmentJobClient } from "@/lib/enrichment/enrichment-job-client";
 import {
@@ -17,12 +18,34 @@ import { ENRICHMENT_WORKER_BATCH_LIMIT } from "@/lib/enrichment/registry";
 
 export type { EnrichmentJobRunSummary } from "@/lib/enrichment/enrichment-worker-core";
 
+function createGenerateFn() {
+  return async ({
+    userId: jobUserId,
+    provider,
+    modelId,
+    systemInstruction,
+    prompt,
+    maxOutputTokens,
+  }: {
+    userId: string;
+    provider: AIProviderId;
+    modelId: string;
+    systemInstruction: string;
+    prompt: string;
+    maxOutputTokens: number;
+  }) => {
+    const result = await generateTextForUser(jobUserId, provider, {
+      modelId,
+      systemInstruction,
+      prompt,
+      maxOutputTokens,
+    });
+    return { text: result.text };
+  };
+}
+
 /**
- * Processes queued enrichment jobs for one verified user.
- *
- * Mirrors the embedding worker's safety rules: no active provider or no saved
- * credential means no provider calls; claims are scoped to the active provider;
- * each job uses only its own provider's answer model and encrypted key.
+ * Processes queued enrichment jobs for one verified user (`after()` fast path).
  */
 export async function processEnrichmentJobsForUser(
   userId: string,
@@ -60,27 +83,40 @@ export async function processEnrichmentJobsForUser(
     {
       jobs: createEnrichmentJobClient(),
       extract: extractUrlMetadata,
-      generate: async ({
-        userId: jobUserId,
-        provider,
-        modelId,
-        systemInstruction,
-        prompt,
-        maxOutputTokens,
-      }) => {
-        const result = await generateTextForUser(jobUserId, provider, {
-          modelId,
-          systemInstruction,
-          prompt,
-          maxOutputTokens,
-        });
-        return { text: result.text };
-      },
+      fetchYouTubeMetadata: fetchYouTubeOEmbedMetadata,
+      generate: createGenerateFn(),
     },
     {
       limit: options.limit ?? ENRICHMENT_WORKER_BATCH_LIMIT,
       userId: ownerId,
       provider: activeProvider,
+    },
+  );
+}
+
+/**
+ * Cross-user scheduled enrichment worker invoked by the CRON_SECRET-protected
+ * internal maintenance endpoint. Each job uses its own owner's active provider
+ * and encrypted BYOK credential; Postgres filters out users without credentials.
+ */
+export async function processEnrichmentJobsForAllUsers(
+  options: { limit?: number } = {},
+): Promise<EnrichmentJobRunSummary> {
+  if (!isEncryptionKeyConfigured()) {
+    return emptyEnrichmentRunSummary();
+  }
+
+  return processEnrichmentJobs(
+    {
+      jobs: createEnrichmentJobClient(),
+      extract: extractUrlMetadata,
+      fetchYouTubeMetadata: fetchYouTubeOEmbedMetadata,
+      generate: createGenerateFn(),
+    },
+    {
+      limit: options.limit ?? 5,
+      userId: null,
+      provider: null,
     },
   );
 }

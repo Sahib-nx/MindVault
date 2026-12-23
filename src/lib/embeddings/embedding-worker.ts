@@ -99,3 +99,35 @@ export async function processEmbeddingJobsForUser(
     },
   );
 }
+
+/**
+ * Cross-user scheduled embedding worker invoked by the CRON_SECRET-protected
+ * internal maintenance endpoint. Each job uses its own owner's provider and
+ * encrypted BYOK credential.
+ */
+export async function processEmbeddingJobsForAllUsers(
+  options: { limit?: number } = {},
+): Promise<EmbeddingJobRunSummary> {
+  if (!isEncryptionKeyConfigured()) {
+    return emptyEmbeddingRunSummary();
+  }
+
+  return processEmbeddingJobs(
+    {
+      jobs: createEmbeddingJobClient(),
+      getAdapter: (provider) => {
+        if (!isAIProviderId(provider)) {
+          throw new Error("Unsupported embedding provider.");
+        }
+        return getEmbeddingProviderAdapter(provider);
+      },
+      loadCredential: (verifiedUserId, provider: AIProviderId) =>
+        loadDecryptedCredentialForUser(verifiedUserId, provider),
+    },
+    {
+      limit: options.limit ?? 8,
+      userId: null,
+      provider: null,
+    },
+  );
+}

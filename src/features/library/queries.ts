@@ -1,6 +1,7 @@
 import "server-only";
 
 import { createClient } from "@/lib/supabase/server";
+import { getVerifiedSessionClaims } from "@/lib/auth/server";
 import { isSafeThumbnailUrl } from "@/lib/thumbnails/thumbnail-url";
 import { fallbackTitleFromUrl, detectPlatform } from "@/lib/url";
 import type {
@@ -238,9 +239,8 @@ export async function listResources(
   offset = 0,
   limit = DEFAULT_PAGE_SIZE,
 ): Promise<ResourceListResult> {
-  const supabase = await createClient();
-  const { data: claims } = await supabase.auth.getClaims();
-  const userId = claims?.claims?.sub;
+  const [supabase, session] = await Promise.all([createClient(), getVerifiedSessionClaims()]);
+  const userId = session?.userId;
   if (!userId) return { resources: [], total: 0 };
 
   const safeOffset = Math.max(0, Math.floor(offset));
@@ -334,12 +334,11 @@ export async function listResources(
  * titles (no joins, no description/metadata payloads).
  */
 export async function listResourceOptions(limit = 100): Promise<{ id: string; title: string }[]> {
-  const supabase = await createClient();
-  const { data: claims } = await supabase.auth.getClaims();
-  const userId = claims?.claims?.sub;
+  const safeLimit = Math.min(200, Math.max(1, Math.floor(limit)));
+  const [supabase, session] = await Promise.all([createClient(), getVerifiedSessionClaims()]);
+  const userId = session?.userId;
   if (!userId) return [];
 
-  const safeLimit = Math.min(200, Math.max(1, Math.floor(limit)));
   const { data, error } = await supabase
     .from("resources")
     .select("id, title, original_url")
@@ -395,8 +394,8 @@ export async function getResourcesByIds(
   if (unique.length === 0) return [];
 
   const supabase = existingClient ?? (await createClient());
-  const { data: claims } = await supabase.auth.getClaims();
-  const userId = claims?.claims?.sub;
+  const session = existingClient ? null : await getVerifiedSessionClaims();
+  const userId = session?.userId ?? (await supabase.auth.getClaims()).data?.claims?.sub;
   if (!userId) return [];
 
   const { data, error } = await supabase
@@ -412,9 +411,8 @@ export async function getResourcesByIds(
 
 /** One resource by id, or null when it does not exist or belongs to another user. */
 export async function getResourceById(id: string): Promise<Resource | null> {
-  const supabase = await createClient();
-  const { data: claims } = await supabase.auth.getClaims();
-  const userId = claims?.claims?.sub;
+  const [supabase, session] = await Promise.all([createClient(), getVerifiedSessionClaims()]);
+  const userId = session?.userId;
   if (!userId) return null;
 
   const { data, error } = await supabase
@@ -545,9 +543,8 @@ async function countResources(
 
 /** Counts and preview lists for the overview page. */
 export async function getOverviewData(): Promise<OverviewData> {
-  const supabase = await createClient();
-  const { data: claims } = await supabase.auth.getClaims();
-  const userId = claims?.claims?.sub;
+  const [supabase, session] = await Promise.all([createClient(), getVerifiedSessionClaims()]);
+  const userId = session?.userId;
   if (!userId) {
     return {
       stats: {

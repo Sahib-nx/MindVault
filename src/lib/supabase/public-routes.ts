@@ -14,7 +14,8 @@ export function isSessionFreePath(pathname: string): boolean {
   return (
     PUBLIC_PWA_PATHS.includes(pathname as (typeof PUBLIC_PWA_PATHS)[number]) ||
     pathname.startsWith("/share/") ||
-    pathname === "/api/internal/thumbnails/run"
+    pathname === "/api/internal/thumbnails/run" ||
+    pathname === "/api/internal/ai-jobs/run"
   );
 }
 

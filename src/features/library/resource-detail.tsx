@@ -32,8 +32,9 @@ import {
   retryResourceEnrichmentAction,
   toggleFavoriteAction,
 } from "@/features/library/actions";
-import { useLibrary } from "@/features/library/library-provider";
+import { useLibraryData } from "@/features/library/library-provider";
 import { ResourceEditDialog } from "@/features/library/resource-edit-dialog";
+import { fetchWithTimeout } from "@/lib/client-request";
 import { resourceTypeMeta } from "@/lib/resource-meta";
 import { getHostname, formatDate } from "@/lib/utils";
 import type { EnrichmentStatus, ExtractionStatus, Resource } from "@/types";
@@ -80,10 +81,29 @@ function enrichmentErrorMessage(code: string | null): string {
 
 export function ResourceDetail({ resource }: { resource: Resource }) {
   const router = useRouter();
-  const { getCollection } = useLibrary();
+  const { getCollection } = useLibraryData();
   const [editOpen, setEditOpen] = React.useState(false);
   const [deleteOpen, setDeleteOpen] = React.useState(false);
   const [pending, startTransition] = React.useTransition();
+  const serverSnapshotKey = `${resource.id}|${resource.updatedAt}|${resource.enrichmentStatus}|${resource.extractionStatus}|${resource.aiSummary ?? ""}`;
+  const [pollTimedOutFor, setPollTimedOutFor] = React.useState<string | null>(null);
+  const [liveStatus, setLiveStatus] = React.useState<{
+    snapshotKey: string;
+    enrichmentStatus: EnrichmentStatus;
+    enrichmentErrorCode: string | null;
+    extractionStatus: ExtractionStatus;
+    extractionErrorCode: string | null;
+    aiSummary: string | null;
+  } | null>(null);
+
+  const activeLiveStatus = liveStatus?.snapshotKey === serverSnapshotKey ? liveStatus : null;
+  const pollTimedOut = pollTimedOutFor === serverSnapshotKey;
+
+  const effectiveEnrichmentStatus = activeLiveStatus?.enrichmentStatus ?? resource.enrichmentStatus;
+  const effectiveEnrichmentErrorCode =
+    activeLiveStatus?.enrichmentErrorCode ?? resource.enrichmentErrorCode;
+  const effectiveExtractionStatus = activeLiveStatus?.extractionStatus ?? resource.extractionStatus;
+  const effectiveAiSummary = activeLiveStatus?.aiSummary ?? resource.aiSummary;
 
   const isArchived = resource.status === "archived";
   const collections = resource.collectionIds
@@ -91,26 +111,127 @@ export function ResourceDetail({ resource }: { resource: Resource }) {
     .filter((collection): collection is NonNullable<typeof collection> => Boolean(collection));
 
   const isWorking =
-    resource.enrichmentStatus === "queued" ||
-    resource.enrichmentStatus === "processing" ||
-    resource.extractionStatus === "pending" ||
-    resource.extractionStatus === "processing";
+    effectiveEnrichmentStatus === "queued" ||
+    effectiveEnrichmentStatus === "processing" ||
+    effectiveExtractionStatus === "pending" ||
+    effectiveExtractionStatus === "processing";
 
-  // While background work is queued or running, refresh the server component
-  // every few seconds so status and AI summary appear without a manual reload.
-  // Polling is bounded so an idle worker never causes endless refreshes.
+  // Lightweight bounded-backoff status polling (4s -> 8s -> 15s, max 60s).
+  // Fetches only `/api/resources/[id]/status` instead of repeatedly triggering
+  // full-page `router.refresh()`. Pauses when the tab is hidden, cancels on
+  // unmount, prevents overlapping requests, and refreshes once only when work
+  // reaches a terminal ready state.
   React.useEffect(() => {
     if (!isWorking) return;
+    const BACKOFF_MS = [4_000, 8_000, 15_000] as const;
     const deadline = Date.now() + 60_000;
-    const timer = window.setInterval(() => {
+    let attempt = 0;
+    let cancelled = false;
+    let timerId: number | null = null;
+    let inFlight: AbortController | null = null;
+
+    const clearTimer = () => {
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+    };
+
+    const scheduleNext = () => {
+      if (cancelled) return;
       if (Date.now() >= deadline) {
-        window.clearInterval(timer);
+        setPollTimedOutFor(serverSnapshotKey);
         return;
       }
-      router.refresh();
-    }, 4_000);
-    return () => window.clearInterval(timer);
-  }, [isWorking, router]);
+      if (document.visibilityState === "hidden") return;
+      const delay = BACKOFF_MS[Math.min(attempt, BACKOFF_MS.length - 1)];
+      attempt += 1;
+      timerId = window.setTimeout(() => void checkStatus(), delay);
+    };
+
+    const checkStatus = async () => {
+      if (cancelled || inFlight || document.visibilityState === "hidden") return;
+      const controller = new AbortController();
+      inFlight = controller;
+      try {
+        const response = await fetchWithTimeout(
+          `/api/resources/${resource.id}/status`,
+          { method: "GET", headers: { Accept: "application/json" } },
+          { timeoutMs: 8_000, signal: controller.signal },
+        );
+        if (cancelled || !response.ok) {
+          scheduleNext();
+          return;
+        }
+        const payload = (await response.json()) as {
+          ok?: boolean;
+          data?: {
+            enrichmentStatus?: EnrichmentStatus;
+            enrichmentErrorCode?: string | null;
+            extractionStatus?: ExtractionStatus;
+            extractionErrorCode?: string | null;
+            aiSummary?: string | null;
+          };
+        };
+        if (cancelled || !payload.ok || !payload.data) {
+          scheduleNext();
+          return;
+        }
+        const nextEnrich = payload.data.enrichmentStatus ?? effectiveEnrichmentStatus;
+        const nextExtract = payload.data.extractionStatus ?? effectiveExtractionStatus;
+        setLiveStatus({
+          snapshotKey: serverSnapshotKey,
+          enrichmentStatus: nextEnrich,
+          enrichmentErrorCode: payload.data.enrichmentErrorCode ?? null,
+          extractionStatus: nextExtract,
+          extractionErrorCode: payload.data.extractionErrorCode ?? null,
+          aiSummary: payload.data.aiSummary ?? null,
+        });
+
+        const stillWorking =
+          nextEnrich === "queued" ||
+          nextEnrich === "processing" ||
+          nextExtract === "pending" ||
+          nextExtract === "processing";
+
+        if (!stillWorking) {
+          if (nextEnrich === "ready") router.refresh();
+          return;
+        }
+      } catch {
+        // Ignore transient poll errors; next backoff tick or manual refresh recovers.
+      } finally {
+        if (inFlight === controller) inFlight = null;
+      }
+      scheduleNext();
+    };
+
+    const onVisibilityChange = () => {
+      if (cancelled) return;
+      if (document.visibilityState === "hidden") {
+        clearTimer();
+      } else if (!inFlight && timerId === null) {
+        scheduleNext();
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    scheduleNext();
+
+    return () => {
+      cancelled = true;
+      clearTimer();
+      inFlight?.abort();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [
+    isWorking,
+    resource.id,
+    serverSnapshotKey,
+    effectiveEnrichmentStatus,
+    effectiveExtractionStatus,
+    router,
+  ]);
 
   const retryEnrichment = () => {
     startTransition(async () => {
@@ -136,7 +257,7 @@ export function ResourceDetail({ resource }: { resource: Resource }) {
     });
   };
 
-  const showAiCard = resource.enrichmentStatus !== "not_requested" || Boolean(resource.aiSummary);
+  const showAiCard = effectiveEnrichmentStatus !== "not_requested" || Boolean(effectiveAiSummary);
 
   const run = (
     action: () => Promise<{ ok: boolean; error?: string }>,
@@ -302,51 +423,80 @@ export function ResourceDetail({ resource }: { resource: Resource }) {
               AI organization
               <Badge
                 variant={
-                  resource.enrichmentStatus === "failed"
+                  effectiveEnrichmentStatus === "failed"
                     ? "outline"
-                    : resource.enrichmentStatus === "waiting_for_ai"
+                    : effectiveEnrichmentStatus === "waiting_for_ai"
                       ? "warning"
-                      : resource.enrichmentStatus === "ready"
+                      : effectiveEnrichmentStatus === "ready" &&
+                          effectiveEnrichmentErrorCode !== "insufficient_metadata"
                         ? "success"
                         : "secondary"
                 }
                 className="ml-auto font-normal"
               >
-                {ENRICHMENT_STATUS_LABELS[resource.enrichmentStatus]}
+                {effectiveEnrichmentStatus === "ready" &&
+                effectiveEnrichmentErrorCode === "insufficient_metadata"
+                  ? "Limited metadata"
+                  : ENRICHMENT_STATUS_LABELS[effectiveEnrichmentStatus]}
               </Badge>
             </CardTitle>
           </CardHeader>
           <CardContent className="flex flex-col gap-4">
-            {resource.aiSummary ? (
+            {effectiveAiSummary ? (
               <div className="flex flex-col gap-1.5">
-                <p className="text-sm leading-relaxed whitespace-pre-line">{resource.aiSummary}</p>
+                <p className="text-sm leading-relaxed whitespace-pre-line">{effectiveAiSummary}</p>
                 <p className="text-muted-foreground text-xs">
-                  AI summary generated from the link and safely extracted page metadata. Fields you
-                  edit yourself are preserved.
+                  {effectiveEnrichmentErrorCode === "insufficient_metadata"
+                    ? "Not enough accessible content or caption was available to generate tags, collections or a full summary. Add a title, caption or note, then retry."
+                    : "AI summary generated from the link and safely extracted page metadata. Fields you edit yourself are preserved."}
                 </p>
               </div>
             ) : null}
 
-            {(resource.enrichmentStatus === "queued" ||
-              resource.enrichmentStatus === "processing" ||
-              resource.extractionStatus === "pending" ||
-              resource.extractionStatus === "processing") && (
-              <p role="status" aria-live="polite" className="flex items-start gap-2 text-sm">
-                <Loader2 className="text-primary mt-0.5 size-4 shrink-0 animate-spin" aria-hidden />
-                <span>
-                  {resource.extractionStatus === "pending" ||
-                  resource.extractionStatus === "processing"
-                    ? "Reading safe page metadata, then organizing this resource with AI in the background."
-                    : resource.enrichmentStatus === "processing"
-                      ? "Organizing this resource with AI in the background. This page updates automatically."
-                      : "Queued for background AI organization. This page updates automatically."}
-                </span>
-              </p>
+            {(effectiveEnrichmentStatus === "queued" ||
+              effectiveEnrichmentStatus === "processing" ||
+              effectiveExtractionStatus === "pending" ||
+              effectiveExtractionStatus === "processing") && (
+              <div role="status" aria-live="polite" className="flex flex-col gap-2 text-sm">
+                <p className="flex items-start gap-2">
+                  {!pollTimedOut && (
+                    <Loader2
+                      className="text-primary mt-0.5 size-4 shrink-0 animate-spin"
+                      aria-hidden
+                    />
+                  )}
+                  <span>
+                    {pollTimedOut
+                      ? "Still processing in the background. You can check back later or refresh now."
+                      : effectiveExtractionStatus === "pending" ||
+                          effectiveExtractionStatus === "processing"
+                        ? "Reading safe page metadata, then organizing this resource with AI in the background."
+                        : effectiveEnrichmentStatus === "processing"
+                          ? "Organizing this resource with AI in the background. Status updates automatically."
+                          : "Queued for background AI organization. Status updates automatically."}
+                  </span>
+                </p>
+                {pollTimedOut && (
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => {
+                        setPollTimedOutFor(null);
+                        router.refresh();
+                      }}
+                    >
+                      <RefreshCw />
+                      Refresh status
+                    </Button>
+                  </div>
+                )}
+              </div>
             )}
 
-            {resource.enrichmentStatus === "waiting_for_ai" && (
+            {effectiveEnrichmentStatus === "waiting_for_ai" && (
               <div role="status" className="flex flex-col gap-2 text-sm">
-                <p>{enrichmentErrorMessage(resource.enrichmentErrorCode)}</p>
+                <p>{enrichmentErrorMessage(effectiveEnrichmentErrorCode)}</p>
                 <p className="text-muted-foreground">
                   This resource is saved and searchable. AI organization starts automatically once
                   an AI provider key is available, or you can retry after saving one.
@@ -363,9 +513,9 @@ export function ResourceDetail({ resource }: { resource: Resource }) {
               </div>
             )}
 
-            {resource.enrichmentStatus === "failed" && (
+            {effectiveEnrichmentStatus === "failed" && (
               <div role="alert" className="flex flex-col gap-2 text-sm">
-                <p>{enrichmentErrorMessage(resource.enrichmentErrorCode)}</p>
+                <p>{enrichmentErrorMessage(effectiveEnrichmentErrorCode)}</p>
                 <div className="flex flex-wrap gap-2">
                   <Button variant="outline" size="sm" onClick={retryEnrichment} disabled={pending}>
                     {pending ? <Loader2 className="animate-spin" /> : <RefreshCw />}
@@ -378,7 +528,7 @@ export function ResourceDetail({ resource }: { resource: Resource }) {
               </div>
             )}
 
-            {resource.extractionStatus === "skipped" && !resource.aiSummary && (
+            {effectiveExtractionStatus === "skipped" && !effectiveAiSummary && (
               <p className="text-muted-foreground text-xs">
                 Page content was not extracted for this platform. MindVault never bypasses platform
                 restrictions or downloads protected media.
@@ -427,16 +577,16 @@ export function ResourceDetail({ resource }: { resource: Resource }) {
               <InfoRow label="Favorite" value={resource.favorite ? "Yes" : "No"} />
               <InfoRow label="Saved" value={formatDate(resource.savedAt)} />
               <InfoRow label="Last updated" value={formatDate(resource.updatedAt)} />
-              {resource.enrichmentStatus !== "not_requested" && (
+              {effectiveEnrichmentStatus !== "not_requested" && (
                 <InfoRow
                   label="AI organization"
-                  value={ENRICHMENT_STATUS_LABELS[resource.enrichmentStatus]}
+                  value={ENRICHMENT_STATUS_LABELS[effectiveEnrichmentStatus]}
                 />
               )}
-              {resource.extractionStatus !== "not_requested" && (
+              {effectiveExtractionStatus !== "not_requested" && (
                 <InfoRow
                   label="Page extraction"
-                  value={EXTRACTION_STATUS_LABELS[resource.extractionStatus]}
+                  value={EXTRACTION_STATUS_LABELS[effectiveExtractionStatus]}
                 />
               )}
             </dl>

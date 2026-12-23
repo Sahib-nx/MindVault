@@ -2,11 +2,9 @@ import "server-only";
 
 import { createHash } from "node:crypto";
 
-import {
-  loadDecryptedCredentialForUser,
-  listCredentialMetadataForUser,
-} from "@/lib/ai/credential-service";
+import { loadDecryptedCredentialForUser } from "@/lib/ai/credential-service";
 import { isEncryptionKeyConfigured } from "@/lib/ai/encryption";
+import { loadUserSettingsAndCredentials } from "@/lib/ai/settings-loader";
 import { AIError } from "@/lib/ai/errors";
 import { checkRateLimit } from "@/lib/ai/rate-limit";
 import { getProviderDefinition, isAIProviderId } from "@/lib/ai/registry";
@@ -121,50 +119,44 @@ export async function loadEmbeddingSettingsSummary(
   existingClient?: Supabase,
 ): Promise<EmbeddingSettingsSummary> {
   const supabase = existingClient ?? (await createClient());
-  const context = await loadActiveEmbeddingContext(userId, supabase);
+  const shared = await loadUserSettingsAndCredentials(userId);
+  const provider = isAIProviderId(shared.preferredProvider) ? shared.preferredProvider : null;
+  const config = provider ? findEmbeddingConfigForProvider(provider) : null;
+
+  let answerModelId: string | null = null;
+  let activeProviderDisplayName: string | null = null;
+  let answerModelDisplayName: string | null = null;
+  let embeddingModelDisplayName: string | null = null;
+  if (provider) {
+    try {
+      const definition = getProviderDefinition(provider);
+      answerModelId = definition.defaultModelId;
+      activeProviderDisplayName = definition.displayName;
+      answerModelDisplayName =
+        definition.models.find((model) => model.id === answerModelId)?.displayName ?? null;
+    } catch {
+      activeProviderDisplayName = null;
+    }
+    embeddingModelDisplayName = config ? describeEmbeddingModel(config) : null;
+  }
 
   let status: EmbeddingStatusSummary;
   try {
-    status = context.config
-      ? await loadEmbeddingStatus(supabase, context.config)
-      : emptyEmbeddingStatus(false);
+    status = config ? await loadEmbeddingStatus(supabase, config) : emptyEmbeddingStatus(false);
   } catch {
     status = emptyEmbeddingStatus(false);
   }
 
-  let credentialConfigured = false;
-  if (userId && context.provider) {
-    try {
-      const metadata = await listCredentialMetadataForUser(userId);
-      credentialConfigured = metadata.storageReady
-        ? metadata.credentials.some((row) => row.provider === context.provider)
-        : false;
-    } catch {
-      credentialConfigured = false;
-    }
-  }
-
-  let activeProviderDisplayName: string | null = null;
-  let answerModelDisplayName: string | null = null;
-  let embeddingModelDisplayName: string | null = null;
-  if (context.provider) {
-    try {
-      const definition = getProviderDefinition(context.provider);
-      activeProviderDisplayName = definition.displayName;
-      answerModelDisplayName =
-        definition.models.find((model) => model.id === context.answerModelId)?.displayName ?? null;
-    } catch {
-      activeProviderDisplayName = null;
-    }
-    embeddingModelDisplayName = context.config ? describeEmbeddingModel(context.config) : null;
-  }
+  const credentialConfigured =
+    Boolean(userId && provider && shared.storageReady) &&
+    shared.credentials.some((row) => row.provider === provider);
 
   return {
-    activeProvider: context.provider,
+    activeProvider: provider,
     activeProviderDisplayName,
-    answerModelId: context.answerModelId,
+    answerModelId,
     answerModelDisplayName,
-    config: context.config,
+    config,
     embeddingModelDisplayName,
     status,
     credentialConfigured,

@@ -1,10 +1,9 @@
 import * as React from "react";
 
+import { AppDialogs } from "@/components/layout/app-dialogs";
 import { MobileBottomNav } from "@/components/layout/mobile-nav";
 import { Sidebar } from "@/components/layout/sidebar";
 import { Topbar } from "@/components/layout/topbar";
-import { CreateCollectionDialog } from "@/features/collections/create-collection-dialog";
-import { SaveResourceDialog } from "@/features/library/save-resource-dialog";
 import type { AppUser } from "@/types";
 
 export function AppShell({ children, user }: { children: React.ReactNode; user: AppUser }) {
@@ -27,8 +26,7 @@ export function AppShell({ children, user }: { children: React.ReactNode; user: 
         </main>
       </div>
       <MobileBottomNav user={user} />
-      <SaveResourceDialog />
-      <CreateCollectionDialog />
+      <AppDialogs />
     </div>
   );
 }

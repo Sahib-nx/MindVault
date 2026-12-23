@@ -142,7 +142,7 @@ async function replaceHighlightTags(
 
 function revalidateHighlights(resourceId?: string) {
   revalidatePath("/highlights", "layout");
-  revalidatePath("/", "layout");
+  revalidatePath("/rediscover");
   if (resourceId) revalidatePath(`/resources/${resourceId}`);
 }
 

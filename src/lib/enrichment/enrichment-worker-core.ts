@@ -1,6 +1,7 @@
 import { AIError } from "@/lib/ai/errors";
 import type { AIProviderId } from "@/lib/ai/types";
 import { extractUrlContent, type ExtractionOutcome } from "@/lib/capture/extract-core";
+import type { YouTubeOEmbedMetadata } from "@/lib/capture/youtube-oembed-core";
 import type {
   ClaimedEnrichmentJobRow,
   EnrichmentJobClient,
@@ -24,6 +25,8 @@ export interface EnrichmentWorkerDeps {
   jobs: EnrichmentJobClient;
   /** Safe extraction for one URL. Never executes page scripts. */
   extract?: (url: string) => Promise<ExtractionOutcome>;
+  /** Safe public YouTube oEmbed metadata lookup (no scraping, no media). */
+  fetchYouTubeMetadata?: (url: string) => Promise<YouTubeOEmbedMetadata | null>;
   /** Calls the active provider's verified answer model. */
   generate(input: {
     userId: string;
@@ -111,6 +114,35 @@ function promptExtractionFromJob(
   };
 }
 
+const GENERIC_PLATFORM_TITLES = new Set([
+  "instagram reel",
+  "instagram post",
+  "instagram video",
+  "instagram link",
+  "instagram.com",
+  "youtube.com",
+  "youtu.be",
+]);
+
+function hasMinimalTopicEvidence(
+  job: ClaimedEnrichmentJobRow,
+  extraction: EnrichmentPromptInput["extraction"],
+): boolean {
+  if ((job.description ?? "").trim().length >= 8) return true;
+  if ((extraction.title ?? "").trim().length >= 3) return true;
+  if ((extraction.description ?? "").trim().length >= 8) return true;
+  if ((extraction.text ?? "").trim().length >= 16) return true;
+
+  const title = (job.title ?? "").trim().toLowerCase();
+  if (!title || GENERIC_PLATFORM_TITLES.has(title)) return false;
+  // Bare shortcode fallbacks like "dhp4lpsq0 · instagram.com" carry no topic signal.
+  if (/^[a-z0-9_-]{6,20}\s*·\s*instagram\.com$/i.test(title)) return false;
+  if (job.platform === "instagram" && !/\s/.test(title) && /^[a-z0-9_-]{6,20}$/i.test(title)) {
+    return false;
+  }
+  return true;
+}
+
 function sanitizeResultForJob(
   job: ClaimedEnrichmentJobRow,
   result: EnrichmentRpcResult,
@@ -183,10 +215,35 @@ export async function processEnrichmentJobs(
 
     if (!hasStoredExtraction(job)) {
       let outcome: ExtractionOutcome;
-      try {
-        outcome = await extract(job.original_url);
-      } catch {
-        outcome = { status: "failed", errorCode: "extraction_failed" };
+      if (job.platform === "youtube" && deps.fetchYouTubeMetadata) {
+        let oembed: YouTubeOEmbedMetadata | null = null;
+        try {
+          oembed = await deps.fetchYouTubeMetadata(job.original_url);
+        } catch {
+          oembed = null;
+        }
+        outcome = oembed
+          ? {
+              status: "ready",
+              title: oembed.title,
+              description: null,
+              siteName: oembed.authorName ? `${oembed.authorName} · YouTube` : "YouTube",
+              text: [
+                `Video title: ${oembed.title}`,
+                oembed.authorName ? `Channel: ${oembed.authorName}` : null,
+                "Source: YouTube oEmbed metadata only (video transcript/content was not accessed).",
+              ]
+                .filter(Boolean)
+                .join("\n"),
+              finalUrl: job.original_url,
+            }
+          : { status: "skipped", errorCode: "platform_limited" };
+      } else {
+        try {
+          outcome = await extract(job.original_url);
+        } catch {
+          outcome = { status: "failed", errorCode: "extraction_failed" };
+        }
       }
 
       let recordResult: string;
@@ -208,6 +265,29 @@ export async function processEnrichmentJobs(
         continue;
       }
       promptExtraction = extractionForPrompt(outcome, promptExtraction);
+    }
+
+    // Honest sparse-content guard: when no real caption, title or extracted
+    // metadata exists (e.g. URL-only Instagram Reel), skip the AI call instead
+    // of hallucinating descriptions, topical tags or meaningless collections.
+    if (!hasMinimalTopicEvidence(job, promptExtraction)) {
+      try {
+        const outcome = await deps.jobs.completeJob(job.job_id, job.lock_token, {
+          summary:
+            "Content could not be accessed automatically. Add a caption, title or note to organize this resource.",
+          title: null,
+          description: null,
+          type: null,
+          tags: [],
+          collection_id: null,
+          new_collection_name: null,
+          insufficient_metadata: true,
+        });
+        recordOutcome(summary, outcome);
+      } catch {
+        summary.errors += 1;
+      }
+      continue;
     }
 
     const prompt = buildEnrichmentPrompt({
